@@ -288,6 +288,7 @@ for each one, where its values come from:
 | `MultipleValues` | `TRUE` if a sample may hold several values |
 | `DynamicEnum` | ontology root CURIE(s), `;`-separated, e.g. `NCIT:C3262` |
 | `DynamicEnumProperty` | `descendant` (default) or `children` of each root |
+| `DynamicEnumExclude` | optional (`dynamic.enum.exclude` in registry tables); CURIE(s) whose branches, each term and its descendants, are removed from the roots, e.g. `NCIT:C21599;NCIT:C34070` |
 | `AllowedValues` | `;`-separated labels for a closed value set |
 
 The schema table's fields are the SchemaMapper target schema, and each

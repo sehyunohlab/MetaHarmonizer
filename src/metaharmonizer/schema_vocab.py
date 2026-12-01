@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 _NAME_COLS = ("ColName", "col.name", "field_name")
 _ROOT_COLS = ("DynamicEnum", "dynamic.enum", "ontology_root")
 _PROP_COLS = ("DynamicEnumProperty", "dynamic.enum.property", "ontology_root_property")
+# Optional: branches removed from the roots (each term and its descendants),
+# e.g. body_site = NCIT:C12219 minus NCIT:C21599|NCIT:C34070.
+_EXCL_COLS = ("DynamicEnumExclude", "dynamic.enum.exclude", "ontology_root_exclude")
 _ALLOWED_COLS = ("AllowedValues", "allowedvalues", "allowed_values")
 _MULTI_COLS = ("MultipleValues", "multiplevalues", "multiple_values")
 _CLASS_COLS = ("ColClass", "col.class")
@@ -80,6 +83,8 @@ class FieldVocab:
     allowed_codes: Tuple[str, ...] = ()
     # static.enum CURIEs given without labels: each term is added as it is
     static_terms: Tuple[str, ...] = ()
+    # dynamic.enum.exclude: branches (term + descendants) removed from the roots
+    excludes: Tuple[str, ...] = ()
 
     @property
     def has_vocabulary(self) -> bool:
@@ -140,6 +145,7 @@ def read_schema_table(schema_table: Union[str, Path, pd.DataFrame]) -> Dict[str,
     root_c, prop_c = _pick(df, _ROOT_COLS), _pick(df, _PROP_COLS)
     allow_c, multi_c = _pick(df, _ALLOWED_COLS), _pick(df, _MULTI_COLS)
     ctype_c, static_c = _pick(df, _CTYPE_COLS), _pick(df, _STATIC_COLS)
+    excl_c = _pick(df, _EXCL_COLS)
     out: Dict[str, FieldVocab] = {}
     for _, r in df.iterrows():
         f = _cell(r[name])
@@ -152,14 +158,20 @@ def read_schema_table(schema_table: Union[str, Path, pd.DataFrame]) -> Dict[str,
         rv = read_row_values(r[ctype_c] if ctype_c else "",
                              r[allow_c] if allow_c else "",
                              r[static_c] if static_c else "", f)
+        roots = _parse_roots(r[root_c]) if root_c else ()
+        excludes = _parse_roots(r[excl_c]) if excl_c else ()
+        if excludes and not roots:
+            logger.warning("[schema_vocab] %s: dynamic.enum.exclude without a root; ignored", f)
+            excludes = ()
         out[f] = FieldVocab(
             field=f,
-            roots=_parse_roots(r[root_c]) if root_c else (),
+            roots=roots,
             root_property=prop,
             allowed_values=rv.labels,
             multiple_values=_to_bool(r[multi_c]) if multi_c else False,
             allowed_codes=rv.codes,
             static_terms=rv.static_terms,
+            excludes=excludes,
         )
     return out
 
@@ -250,19 +262,37 @@ def build_corpora(vocab: FieldVocab, cache_dir: Optional[Path] = None,
     """OntoMapEngine corpora for one field.
 
     One corpus per ontology prefix among the field's roots and standalone
-    ``static.enum`` terms, keyed by them (so fields with the same roots share
-    it), plus a local corpus for allowed values those corpora do not already
+    ``static.enum`` terms, keyed by them (so fields with the same roots and
+    exclusions share it). Excluded branches (``dynamic.enum.exclude``: each
+    term and its descendants) are removed from the root terms. Plus a local
+    corpus for allowed values those corpora do not already
     cover: a label they lack, or a label they have under a different ID than
     the value's ``static.enum`` one (both entries are then kept).
     """
     by_prefix: Dict[str, List[Tuple[str, pd.DataFrame]]] = {}
     sources = [(r, vocab.root_property, r) for r in vocab.roots]
     sources += [(t, "self", "s_" + t) for t in vocab.static_terms if t not in vocab.roots]
+    # IDs to drop from root terms: each excluded term and its descendants
+    cut = set()
+    root_prefixes = {r.split(":", 1)[0].upper() for r in vocab.roots if ":" in r}
+    for x in vocab.excludes:
+        if ":" not in x or x.split(":", 1)[0].upper() not in root_prefixes:
+            logger.warning("[schema_vocab] %s: excluded %r matches no root prefix; skipped",
+                           vocab.field, x)
+            continue
+        cut.add(x.upper())
+        cut |= set(root_corpus(x, "descendant", cache_dir, fetch)["obo_id"].astype(str).str.upper())
     for root, relation, name in sources:
         if ":" not in root:
             logger.warning("[schema_vocab] %s: %r is not a CURIE; skipped", vocab.field, root)
             continue
         df = root_corpus(root, relation, cache_dir, fetch)
+        if cut and relation != "self":
+            n0 = len(df)
+            df = df[~df["obo_id"].astype(str).str.upper().isin(cut)]
+            if len(df) < n0:
+                logger.info("[schema_vocab] %s: %d %s terms in excluded branches dropped",
+                            vocab.field, n0 - len(df), root)
         if not df.empty:
             by_prefix.setdefault(root.split(":", 1)[0].upper(), []).append((name, df))
 
@@ -270,8 +300,12 @@ def build_corpora(vocab: FieldVocab, cache_dir: Optional[Path] = None,
     known: Dict[str, set] = {}   # lower-cased label -> upper-cased obo_ids
     for prefix, parts in by_prefix.items():
         df = pd.concat([d for _, d in parts], ignore_index=True).drop_duplicates("obo_id")
+        # Exclusions are part of the key: the same root with and without them
+        # (body_site vs specimen_type under NCIT:C12219) are different corpora.
+        excl = [x for x in vocab.excludes if x.split(":", 1)[0].upper() == prefix]
         key = _safe("v_" + "_".join(r for r, _ in parts)
-                    + ("_children" if vocab.root_property == "children" else ""))
+                    + ("_children" if vocab.root_property == "children" else "")
+                    + ("_minus_" + "_".join(excl) if excl else ""))
         out.append(VocabCorpus(key=key, ontology_source=prefix.lower(),
                                corpus_df=df.reset_index(drop=True)))
         for lab, code in zip(df["label"].astype(str), df["obo_id"].astype(str)):

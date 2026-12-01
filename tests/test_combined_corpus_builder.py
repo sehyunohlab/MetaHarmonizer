@@ -189,6 +189,36 @@ class TestBuild:
         builder.build(dynamic_roots=["NCIT:C7057"], prop="children")
         assert builder._nci_client.descendants_calls == [("C7057", 1)]
 
+    def test_exclude_drops_branch_ncit(self, builder):
+        # fake NCI: root -> root + "<code>d"; excluding NCIT:C1d removes it and
+        # its descendants (codes only: no concept fetch for the excluded branch)
+        recs = builder.build(dynamic_roots=["NCIT:C1"], exclude=["NCIT:C1d"])
+        assert {r["obo_id"] for r in recs} == {"NCIT:C1"}
+        assert builder._nci_client.descendants_calls == [("C1", 50), ("C1d", 50)]
+        assert builder._nci_client.concept_calls == [["C1", "C1d"]]
+
+    def test_exclude_drops_branch_ols(self, builder):
+        recs = builder.build(dynamic_roots=["MONDO:0000001"],
+                             exclude=["MONDO:0000001d"])
+        assert {r["obo_id"] for r in recs} == {"MONDO:0000001"}
+
+    def test_exclude_keeps_static_terms(self, builder):
+        recs = builder.build(dynamic_roots=["NCIT:C1"], static_terms=["NCIT:C1d"],
+                             exclude=["NCIT:C1d"])
+        assert {r["obo_id"] for r in recs} == {"NCIT:C1", "NCIT:C1d"}
+
+    def test_exclude_with_unmatched_prefix_is_skipped(self, builder):
+        recs = builder.build(dynamic_roots=["NCIT:C1"], exclude=["MONDO:0000001"])
+        assert {r["obo_id"] for r in recs} == {"NCIT:C1", "NCIT:C1d"}
+
+    def test_from_schema_row_reads_exclude_column(self, builder):
+        row = {"col.name": "body_site", "corpus.type": "dynamic_enum",
+               "dynamic.enum": "NCIT:C1", "dynamic.enum.property": "descendant",
+               "dynamic.enum.exclude": "NCIT:C1d"}
+        assert {r["obo_id"] for r in builder.build_from_schema_row(row)} == {"NCIT:C1"}
+        assert {r["obo_id"] for r in builder.build_field_corpus(
+            row, fetch_static_synonyms=False)} == {"NCIT:C1"}
+
     def test_mixed_corpus_partitions_for_engine(self, builder):
         recs = builder.build(dynamic_roots=["NCIT:C7057", "MONDO:0000001"])
         groups = builder.partition_by_ontology(recs)
