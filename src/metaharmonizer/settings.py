@@ -115,10 +115,11 @@ class Settings:
     value_percentage_thresh: float = 0.2
     llm_threshold: float = 0.5
     # SchemaMapper stage-2 NCI EVS ontology matcher. It queries the live NCI
-    # EVS web API with a column's values and its name; False keeps stage 2 to
-    # the local value dictionary, so schema mapping makes no web calls.
+    # EVS web API with a column's values and its name. Off by default, so
+    # schema mapping makes no web calls and source values stay local; stage 2
+    # uses the local value dictionary only. Opt in with True.
     # Env: SM_NCI_ONTOLOGY (0/1, false/true, off/on).
-    nci_ontology: bool = True
+    nci_ontology: bool = False
 
     # --- Tier B deployment paths (defaults already env-resolved in _paths) ---
     data_dir: Path = field(default_factory=lambda: _paths.DATA_DIR)
@@ -168,7 +169,7 @@ class Settings:
             value_percentage_thresh=_pick(
                 o, f, "value_percentage_thresh", None, 0.2, float),
             llm_threshold=_pick(o, f, "llm_threshold", None, 0.5, float),
-            nci_ontology=_pick(o, f, "nci_ontology", "SM_NCI_ONTOLOGY", True, _to_bool),
+            nci_ontology=_pick(o, f, "nci_ontology", "SM_NCI_ONTOLOGY", False, _to_bool),
             data_dir=Path(_pick(o, f, "data_dir", "METAHARMONIZER_DATA_DIR",
                                 str(_paths.DATA_DIR))),
             sm_output_dir=Path(_pick(o, f, "sm_output_dir", "SM_OUTPUT_DIR",
