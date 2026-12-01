@@ -10,8 +10,15 @@ from metaharmonizer.settings import Settings, _to_bool
 
 # ── Settings resolution ───────────────────────────────────────────────────────
 
-def test_default_is_on():
-    assert Settings().nci_ontology is True
+def test_default_is_off(monkeypatch):
+    monkeypatch.delenv("SM_NCI_ONTOLOGY", raising=False)
+    assert Settings().nci_ontology is False
+    assert Settings.resolve().nci_ontology is False
+
+
+def test_env_enables(monkeypatch):
+    monkeypatch.setenv("SM_NCI_ONTOLOGY", "1")
+    assert Settings.resolve().nci_ontology is True
 
 
 def test_env_disables(monkeypatch):
@@ -85,11 +92,22 @@ def test_engine_off_creates_no_client(light_engine):
     nci.assert_not_called()
 
 
-def test_engine_default_on(light_engine):
+def test_engine_default_off(light_engine, monkeypatch):
+    monkeypatch.delenv("SM_NCI_ONTOLOGY", raising=False)
     nci, src = light_engine
-    eng = SchemaMapEngine(src)
+    eng = SchemaMapEngine(src, settings=Settings.resolve())
+    assert eng.nci_ontology is False
+    assert eng.nci_client is None and eng.ontology is None
+    nci.assert_not_called()
+
+
+def test_engine_opt_in_warns(light_engine, caplog):
+    nci, src = light_engine
+    with caplog.at_level("WARNING"):
+        eng = SchemaMapEngine(src, nci_ontology=True)
     assert eng.nci_ontology is True and eng.ontology is not None
     nci.assert_called_once()
+    assert "NCI EVS ontology matcher is ON" in caplog.text
 
 
 def test_engine_follows_settings(light_engine):

@@ -213,13 +213,13 @@ class SchemaMapEngine:
                 benchmark-data repo.
             nci_ontology: Enable stage 2's NCI EVS ontology matcher, which
                 sends each column's unique values and its name to the live
-                NCI EVS web API. ``False`` disables it: no NCI client is
-                created, stage 2 runs the local value dictionary only, and
+                NCI EVS web API. ``False`` (the built-in default) creates no
+                NCI client: stage 2 runs the local value dictionary only and
                 schema mapping itself makes no web calls (source values never
-                leave the machine). ``None`` (default) uses
+                leave the machine). ``True`` opts in. ``None`` (default) uses
                 ``settings.nci_ontology`` (env ``SM_NCI_ONTOLOGY``, project
-                file key ``nci_ontology``; built-in default ``True``, the
-                historical behavior). Independent of ``value_dict_path``:
+                file key ``nci_ontology``; built-in default ``False``; it was
+                ``True`` in releases up to 0.4.1). Independent of ``value_dict_path``:
                 values can be on with the NCI matcher off.
         """
         from metaharmonizer.settings import get_settings
@@ -314,6 +314,12 @@ class SchemaMapEngine:
         self.nci_client = (NCIClientSync(root_fields=self.ontology_roots)
                            if self.nci_ontology else None)
         logger.info(f"[Engine] NCI EVS ontology matcher: {'on' if self.nci_ontology else 'off'}")
+        if self.nci_ontology:
+            logger.warning(
+                "[Engine] NCI EVS ontology matcher is ON: stage 2 sends each "
+                "column's unique values and its name to the public NCI EVS API "
+                "(api-evsrest.nci.nih.gov). Set nci_ontology=False or "
+                "SM_NCI_ONTOLOGY=0 to keep source values on this machine.")
 
         # Initialize matchers
         self._init_matchers()

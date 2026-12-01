@@ -249,8 +249,10 @@ engine = SchemaMapEngine(
 )
 ```
 
-**Optional `ontology_root` column.** Stage 2's ontology matcher searches each
-column's values in NCIt. If enough of them fall under a field's NCIt root, it
+**Optional `ontology_root` column.** Stage 2's ontology matcher is **off by
+default**; turn it on with `nci_ontology=True` (or `SM_NCI_ONTOLOGY=1`). It
+sends each column's unique values and its name to the public NCI EVS API and
+searches them in NCIt. If enough of them fall under a field's NCIt root, it
 proposes that field. Name the root(s) per field as CURIEs, separated by `|`:
 
 ``` csv
@@ -267,8 +269,20 @@ sex,no,
 -   **Without the column**, the matcher uses a built-in table of cBioPortal
     field names (`body_site`, `treatment_name`, `disease`, `cancer_type`,
     `cancer_type_details`), and drops any name that is not in your schema.
--   **With `nci_ontology=False`** (or `SM_NCI_ONTOLOGY=0`) the matcher is
-    off, and `ontology_root` has no effect.
+-   **With the matcher off** (the default, `nci_ontology=False`) it makes no
+    web calls and `ontology_root` has no effect.
+-   **When it is worth turning on.** Only when your target schema has **no
+    value dictionary** (no allowed values or dynamic-enum roots, so the local
+    Stage-2 value matcher has nothing to compare against). Once a value
+    dictionary exists, the NCI matcher adds nothing: the columns it would
+    settle are already settled by the value dictionary or by Stage 3.
+
+    In our benchmarks, on OmicsMLRepo (373 cBioPortal studies, 3,758 columns)
+    with no value dictionary, it raised Top-1 by 0.9 points (study-macro).
+    With the registry value dictionary, it changed Top-1 by −0.1 to 0.0 points
+    in all four alias settings; every 95% interval contained zero. On GDC and
+    curatedMetagenomicData, both of which have value dictionaries, it was
+    never significantly better than the local matcher.
 
 `stage2_min_score=` sets how high a Stage 2 score must be to settle a column.
 Below it, the column goes on to Stage 3.
