@@ -14,6 +14,12 @@ Concretely, ``curatedMetagenomicData``'s ``disease`` field declares::
 which this builder turns into one term list: the "Healthy" node merged with every
 descendant of ``NCIT:C7057`` and every descendant of ``MONDO:0000001``.
 
+An optional ``dynamic.enum.exclude`` column (``|`` list of CURIEs) removes
+branches from the dynamic part: each excluded term and all its descendants are
+dropped (e.g. ``body_site`` = ``NCIT:C12219`` minus ``NCIT:C21599|NCIT:C34070``,
+which keeps anatomy and drops genomic coordinates, cytobands and cells).
+Static terms and enum labels are never removed.
+
 Roots may span ontologies (NCIT + MONDO above); OLS4 serves them all, so building
 is uniform. Consumption is not: ``OntoMapEngine`` rejects a single ``corpus_df``
 whose codes span more than one ontology prefix (it partitions by prefix for its
@@ -148,6 +154,7 @@ class CombinedCorpusBuilder:
         prop: str = "descendant",
         include_root: bool = True,
         include_hierarchy: bool = False,
+        exclude: Iterable[str] = (),
     ) -> list[dict]:
         """Build the union corpus.
 
@@ -167,6 +174,9 @@ class CombinedCorpusBuilder:
         include_hierarchy : bool
             Enrich each dynamic-branch record with parent/child labels
             (passed through to :class:`CorpusBuilder`). Costs ~2x API calls.
+        exclude : iterable of str
+            Branches removed from the dynamic part (``dynamic.enum.exclude``):
+            each term and all its descendants. Static terms are kept.
 
         Returns
         -------
@@ -187,6 +197,16 @@ class CombinedCorpusBuilder:
             self.logger.info(
                 f"Dynamic root {root} ({prop}): {len(branch)} terms")
             records.extend(branch)
+
+        exclude = [normalize_obo_id(x) for x in exclude]
+        if exclude and records:
+            cut = self._excluded_ids(exclude, dynamic_roots)
+            n0 = len(records)
+            records = [r for r in records
+                       if normalize_obo_id(r.get("obo_id") or "") not in cut]
+            self.logger.info(
+                f"Excluded branch(es) {', '.join(exclude)}: "
+                f"{n0 - len(records)} terms removed")
 
         if static_terms:
             static_records = self._fetch_single_records(static_terms)
@@ -218,6 +238,7 @@ class CombinedCorpusBuilder:
             dynamic_roots=dynamic_roots,
             static_terms=static_terms,
             prop=str(prop),
+            exclude=_split_enum_field(get("dynamic.enum.exclude")),
             **kwargs,
         )
 
@@ -271,6 +292,7 @@ class CombinedCorpusBuilder:
                 dynamic_roots=dynamic_roots,
                 prop=str(prop),
                 include_hierarchy=include_hierarchy,
+                exclude=_split_enum_field(get("dynamic.enum.exclude")),
             ))
 
         # 2 & 3. allowedvalues enum labels and static.enum terms
@@ -350,6 +372,40 @@ class CombinedCorpusBuilder:
             include_root=include_root,
             include_hierarchy=include_hierarchy,
         )
+
+    def _excluded_ids(self, exclude: list[str], roots: list[str]) -> set[str]:
+        """IDs of the excluded branches: each term plus all its descendants.
+
+        An excluded CURIE whose prefix matches no root cannot remove anything;
+        it is skipped with a warning. NCIt branches are expanded to codes only
+        (no concept fetch); other ontologies via OLS.
+        """
+        prefixes = {r.split(":", 1)[0].upper() for r in roots}
+        cut: set[str] = set()
+        ncit: list[str] = []
+        for x in exclude:
+            if x.split(":", 1)[0].upper() not in prefixes:
+                self.logger.warning(
+                    f"dynamic.enum.exclude {x}: prefix matches no root; skipped")
+                continue
+            cut.add(x)
+            if self._is_ncit(x):
+                ncit.append(x.split(":", 1)[-1])
+            else:
+                recs = self._builder.build_sync(root_term_id=x, include_root=True,
+                                                include_hierarchy=False)
+                cut |= {normalize_obo_id(r.get("obo_id") or "") for r in recs}
+        if ncit:
+            # one event loop for every NCIt branch, so the client's rate
+            # limiter is not reused across loops
+            for desc in run_async(self._async_ncit_codes(ncit)):
+                cut |= {f"NCIT:{d.get('code')}" for d in desc if d.get("code")}
+        return cut
+
+    async def _async_ncit_codes(self, codes: list[str]) -> list[list[dict]]:
+        async with httpx.AsyncClient() as client:
+            return [await self._nci().get_descendants(c, client=client, max_level=50)
+                    for c in codes]
 
     def _build_ncit_branch(self, root: str, *, prop: str,
                            include_root: bool) -> list[dict]:

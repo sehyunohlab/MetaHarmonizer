@@ -314,3 +314,50 @@ def test_static_id_wins_a_tie_with_the_dynamic_term(monkeypatch, tmp_path):
     assert c.loc["healthy", "match1_term_id"] == "NCIT:C999999"
     assert c.loc["healthy", "ontology_source"] == "local"
     assert c.loc["crohn disease", "match1_term_id"] == "NCIT:C2965"
+
+
+# --- dynamic.enum.exclude ----------------------------------------------------
+
+EXCL_TERMS = {
+    ("NCIT:C12219", "descendant"): [
+        {"label": "Organ", "obo_id": "NCIT:C13018"},
+        {"label": "Liver", "obo_id": "NCIT:C12392"},
+        {"label": "Microanatomic Structure", "obo_id": "NCIT:C21599"},
+        {"label": "12: 54646826-54652835", "obo_id": "NCIT:C900001"},
+        {"label": "Cell Part", "obo_id": "NCIT:C34070"},
+        {"label": "5p13.1", "obo_id": "NCIT:C900002"},
+    ],
+    ("NCIT:C21599", "descendant"): [{"label": "12: 54646826-54652835", "obo_id": "NCIT:C900001"}],
+    ("NCIT:C34070", "descendant"): [{"label": "5p13.1", "obo_id": "NCIT:C900002"}],
+}
+EXCL_TABLE = pd.DataFrame({
+    "col.name": ["body_site", "specimen_type", "odd"],
+    "corpus.type": ["dynamic_enum"] * 3,
+    "dynamic.enum": ["NCIT:C12219", "NCIT:C12219", "NCIT:C12219"],
+    "dynamic.enum.property": ["descendant"] * 3,
+    "dynamic.enum.exclude": ["NCIT:C21599|NCIT:C34070", "NA", "MONDO:0000001"],
+})
+
+
+def test_read_schema_table_reads_exclude_column():
+    v = sv.read_schema_table(EXCL_TABLE)
+    assert v["body_site"].excludes == ("NCIT:C21599", "NCIT:C34070")
+    assert v["specimen_type"].excludes == ()
+
+
+def test_exclude_without_root_is_ignored(caplog):
+    t = EXCL_TABLE.assign(**{"dynamic.enum": ["NA", "NA", "NA"]})
+    assert sv.read_schema_table(t)["body_site"].excludes == ()
+    assert "without a root" in caplog.text
+
+
+def test_excluded_branches_are_dropped_and_keyed_apart(tmp_path):
+    fetch = lambda root, rel: EXCL_TERMS[(root, rel)]
+    fc = sv.build_field_corpora(sv.read_schema_table(EXCL_TABLE), tmp_path, fetch)
+    (bs,), (st,), (odd,) = fc["body_site"], fc["specimen_type"], fc["odd"]
+    # excluded terms and their descendants are gone; the rest is kept
+    assert set(bs.corpus_df["obo_id"]) == {"NCIT:C13018", "NCIT:C12392"}
+    # the same root without exclusions is a different corpus, with everything
+    assert bs.key != st.key and len(st.corpus_df) == 6
+    # an exclusion whose prefix matches no root removes nothing
+    assert len(odd.corpus_df) == 6 and odd.key == st.key
