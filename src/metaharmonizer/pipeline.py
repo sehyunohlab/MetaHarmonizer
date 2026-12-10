@@ -18,6 +18,14 @@ Columns whose fields share a corpus are pooled into a **single**
 OntoMapEngine run, so each corpus/model set is loaded once rather than once
 per column.
 
+Two table shapes that defeat per-cell mapping are handled at this layer
+(OntoMapEngine itself stays a pure string→concept function): **one-hot
+indicator columns** (``DIAGNOSIS_CANCER_LOC_LIVER`` = Yes/No — the concept
+is in the header, so the header is mapped and emitted for positively flagged
+rows; see ``map_indicator_headers``), and **survey non-answers**
+(``QUESTION_LEFT_BLANK``, ``DON'T_KNOW``… — abstained from instead of
+force-mapped; see ``drop_non_answer_values``).
+
 The pipeline deliberately does **not** rewrite the input table. OntoMapEngine
 always returns a best guess (it never abstains), so blindly substituting its
 top-1 would silently replace values with confidently-wrong terms. Instead,
@@ -49,6 +57,7 @@ dictionary, draft a schema table, review its ``DynamicEnum`` and
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -73,6 +82,140 @@ _HARMONIZED_COLS = ["curated_field", "corpus_category", "ontology_source",
 
 _EMPTY_STRINGS = {"", "nan", "none"}
 
+# One-hot indicator columns: the column *name* carries the concept and the
+# cells only flag it (DIAGNOSIS_CANCER_LOC_LIVER = Yes/No). Detected when a
+# routed column's whole value domain is flags, noise and non-answers.
+_POSITIVE_FLAGS = {"yes", "y", "true", "t", "1", "1.0", "checked"}
+_NEGATIVE_FLAGS = {"no", "n", "false", "f", "0", "0.0", "unchecked"}
+
+#: Survey non-answers: values that answer the *question process*, not the
+#: question. They are never sent to OntologyMapper (which never abstains and
+#: would force-map them onto an arbitrary concept), on top of the engine's
+#: ``NOISE_VALUES``. Compared after :func:`_norm_answer` normalization.
+NON_ANSWER_VALUES = {
+    "question left blank", "dont know", "do not know", "no answer",
+    "not answered", "not asked", "prefer not to answer", "prefer not answer",
+    "declined to answer", "declined", "refused", "refused to answer",
+    "unsure", "abstraction pending", "left blank", "skipped", "skipped question",
+    "participant did not submit survey", "did not submit survey",
+    "survey not submitted", "not found in record", "no record found",
+}
+
+_SEP_RE = re.compile(r"[\s_\-./]+")
+
+
+def _norm_answer(value: str) -> str:
+    """Lower-cased, apostrophes dropped, separators collapsed to one space
+    (``DON'T_KNOW`` → ``dont know``), for :data:`NON_ANSWER_VALUES` lookups."""
+    return _SEP_RE.sub(" ", str(value).replace("'", "").replace("’", "")).strip().lower()
+
+
+def _header_query(column: str) -> str:
+    """The OntologyMapper query derived from an indicator column's name:
+    separators become spaces (``METS_SITES_AT_METS_DX_LIVER`` →
+    ``METS SITES AT METS DX LIVER``)."""
+    return _SEP_RE.sub(" ", str(column)).strip()
+
+
+def _indicator_queries(columns: Sequence[str]) -> Dict[str, str]:
+    """OntologyMapper queries for the indicator columns of one curated field.
+
+    One-hot families share a prefix that names the question, not the answer
+    (``DIAGNOSIS_CANCER_LOC_BRAIN`` / ``_LIVER`` / ``_SKIN``), and mapping
+    the full header drags the match toward the prefix. For each column, the
+    longest token prefix it shares with a sibling is stripped when that
+    leaves a payload (shared prefix ≥ 2 tokens, remainder non-empty), so the
+    family maps as ``BRAIN`` / ``LIVER`` / ``SKIN``; a lone column (or one
+    sharing no real prefix) keeps its whole header.
+    """
+    tokens = {c: _header_query(c).split() for c in columns}
+    out = {}
+    for col, toks in tokens.items():
+        shared = 0
+        for other, otoks in tokens.items():
+            if other == col:
+                continue
+            k = 0
+            while (k < min(len(toks), len(otoks))
+                   and toks[k].lower() == otoks[k].lower()):
+                k += 1
+            shared = max(shared, k)
+        if 2 <= shared < len(toks):
+            out[col] = " ".join(toks[shared:])
+        else:
+            out[col] = " ".join(toks)
+    return out
+
+
+def _flag_values(series: pd.Series, noise: Iterable[str]) -> Optional[List[str]]:
+    """The raw positive-flag values of a one-hot indicator column, or ``None``.
+
+    A column qualifies when every distinct non-empty value is a yes/no-style
+    flag, a noise value or a non-answer, with at least one flag present. The
+    returned list holds the positive flags as they appear in the data (so
+    they can be looked up per row later); it is empty for a column whose
+    flags are all negative.
+    """
+    noise = {str(n).lower() for n in noise}
+    vals = series.dropna().astype(str).str.strip()
+    vals = vals[~vals.str.lower().isin(_EMPTY_STRINGS)].unique()
+    positives, seen_flag = [], False
+    for v in vals:
+        lowered = v.lower()
+        if lowered in _POSITIVE_FLAGS:
+            positives.append(v)
+            seen_flag = True
+        elif lowered in _NEGATIVE_FLAGS:
+            seen_flag = True
+        elif lowered in noise or _norm_answer(v) in NON_ANSWER_VALUES:
+            continue
+        else:
+            return None
+    return positives if seen_flag else None
+
+
+def _split_indicator_columns(
+    routing: pd.DataFrame,
+    skipped: pd.DataFrame,
+    data: pd.DataFrame,
+    noise: Iterable[str],
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Dict[str, List[str]]]:
+    """Move one-hot indicator columns out of ``routing`` (and rescue them
+    from a numeric-values skip: 0/1 flags) into their own routing table.
+
+    Returns ``(routing, skipped, indicator_routing, positive_values)`` where
+    ``positive_values`` maps each indicator column to its raw positive flags.
+    """
+    pos_map: Dict[str, List[str]] = {}
+
+    def is_indicator(col: str) -> bool:
+        if col in pos_map:
+            return True
+        if col not in data.columns:
+            return False
+        flags = _flag_values(data[col], noise)
+        if flags is None:
+            return False
+        pos_map[col] = flags
+        return True
+
+    keep_r, keep_s, moved = [], [], []
+    for _, r in routing.iterrows():
+        (moved if is_indicator(r["source_column"]) else keep_r).append(r[_ROUTE_COLS])
+    for _, r in skipped.iterrows():
+        if (str(r.get("reason", "")).startswith("numeric")
+                and is_indicator(r["source_column"])):
+            moved.append(r[_ROUTE_COLS])
+        else:
+            keep_s.append(r)
+    if moved:
+        logger.info("[harmonize] %d one-hot indicator column(s): mapping headers, "
+                    "flag cells select rows", len({r["source_column"] for r in moved}))
+    return (pd.DataFrame(keep_r, columns=_ROUTE_COLS).reset_index(drop=True),
+            pd.DataFrame(keep_s, columns=list(skipped.columns)).reset_index(drop=True),
+            pd.DataFrame(moved, columns=_ROUTE_COLS).reset_index(drop=True),
+            pos_map)
+
 
 @dataclass
 class HarmonizeResult:
@@ -92,6 +235,11 @@ class HarmonizeResult:
         passthrough_routing: Columns whose SchemaMapper top-1 is a field with
             no vocabulary in the schema table, scoring at least
             ``min_schema_score``. :meth:`wide` copies their values as-is.
+        indicator_routing: One-hot indicator columns (the header names the
+            concept, cells only flag it), in the shape of ``routing``. Their
+            *header* is ontology-mapped, and rows whose cell is a positive
+            flag receive that concept; negative flags and non-answers map to
+            nothing. Empty when ``map_indicator_headers=False``.
         errors: ``(category, source)`` → error message for any OntoMapEngine
             run that failed (the rest of the pipeline still completes).
         harmonized: Long table, one row per ``(input row, curated field)`` that
@@ -123,6 +271,7 @@ class HarmonizeResult:
     errors: Dict[CategorySpec, str] = field(default_factory=dict)
     harmonized: pd.DataFrame = field(default_factory=pd.DataFrame)
     passthrough_routing: pd.DataFrame = field(default_factory=pd.DataFrame)
+    indicator_routing: pd.DataFrame = field(default_factory=pd.DataFrame)
     samples: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
     source_data: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
     field_order: List[str] = field(default_factory=list, repr=False)
@@ -161,8 +310,10 @@ class HarmonizeResult:
         h = self.harmonized
         if not h.empty:
             col_score = {}
-            if not self.routing.empty:
-                for r in self.routing.drop_duplicates(["curated_field", "source_column"]).itertuples():
+            routed = [r for r in (self.routing, self.indicator_routing) if not r.empty]
+            if routed:
+                rt = pd.concat(routed, ignore_index=True)
+                for r in rt.drop_duplicates(["curated_field", "source_column"]).itertuples():
                     col_score[(r.curated_field, r.source_column)] = r.schema_score
             for f in h["curated_field"].drop_duplicates():
                 g = h[h["curated_field"] == f].set_index(ROW_ID)
@@ -260,7 +411,6 @@ def _build_harmonized(
     routing: pd.DataFrame,
     combined: pd.DataFrame,
     multi_valued_fields: Iterable[str],
-    noise: Iterable[str],
 ) -> pd.DataFrame:
     """Merge every routed column into one entry per (input row, curated field).
 
@@ -268,12 +418,16 @@ def _build_harmonized(
     that has a mapped value for that row (ties: input column order); other
     columns with a value are recorded in ``dropped``. Multi-valued fields
     keep every column's value, de-duplicated by term.
+
+    A row's cell contributes only when ``(column, value)`` is in ``combined``,
+    so noise and non-answer values (never mapped) contribute nothing — while
+    an indicator column's positive flags (mapped to the header's concept by
+    :func:`harmonize`) do.
     """
     cols_out = [ROW_ID] + _HARMONIZED_COLS
     if combined.empty:
         return pd.DataFrame(columns=cols_out)
     multi = set(multi_valued_fields)
-    skip = {n.lower() for n in noise} | _EMPTY_STRINGS
     tid_col = "match1_term_id" if "match1_term_id" in combined.columns else None
     def _tid(r):
         t = r.get(tid_col) if tid_col else None
@@ -300,8 +454,6 @@ def _build_harmonized(
                 if raw is None or (isinstance(raw, float) and pd.isna(raw)):
                     continue
                 v = str(raw).strip()
-                if v.lower() in skip:
-                    continue
                 hit = lookup.get((c, v))
                 if hit is not None:
                     entries.append((c, v, *hit))
@@ -353,11 +505,19 @@ def _best_per_value(combined: pd.DataFrame) -> pd.DataFrame:
     return best.drop(columns=["_s", "_p", "_i"]).reset_index(drop=True)
 
 
-def _clean_values(series: pd.Series, noise: Iterable[str]) -> List[str]:
-    """Distinct, stripped, non-empty, non-noise string values (order kept)."""
+def _clean_values(series: pd.Series, noise: Iterable[str],
+                  drop_non_answers: bool = True) -> List[str]:
+    """Distinct, stripped, non-empty, non-noise string values (order kept).
+
+    With ``drop_non_answers``, survey non-answers
+    (:data:`NON_ANSWER_VALUES`) are dropped too, so OntologyMapper — which
+    never abstains — is not asked to force-map them onto a concept.
+    """
     noise = {n.lower() for n in noise}
     vals = series.dropna().astype(str).str.strip()
     keep = ~vals.str.lower().isin(_EMPTY_STRINGS | noise)
+    if drop_non_answers:
+        keep &= ~vals.map(lambda v: _norm_answer(v) in NON_ANSWER_VALUES)
     return vals[keep].unique().tolist()
 
 
@@ -500,6 +660,8 @@ def harmonize(
     max_numeric_frac: float = 0.5,
     max_unique_ratio: Optional[float] = 0.9,
     drop_noise_values: bool = True,
+    drop_non_answer_values: bool = True,
+    map_indicator_headers: bool = True,
     schema_kwargs: Optional[Dict[str, Any]] = None,
     onto_kwargs: Optional[Dict[str, Any]] = None,
     multi_valued_fields: Optional[Iterable[str]] = None,
@@ -536,6 +698,22 @@ def harmonize(
         drop_noise_values: Drop SchemaMapper noise values (``unknown``,
             ``not reported``, ``na``…) before ontology mapping, so they are not
             forced onto an ontology term. Defaults to ``True``.
+        drop_non_answer_values: Also drop survey non-answers
+            (:data:`NON_ANSWER_VALUES`: ``QUESTION_LEFT_BLANK``,
+            ``DON'T_KNOW``, ``PREFER_NOT_TO_ANSWER``…) before ontology
+            mapping — they answer the question process, not the question,
+            and OntologyMapper never abstains. Defaults to ``True``.
+        map_indicator_headers: Detect one-hot indicator columns — a routed
+            column whose whole value domain is yes/no-style flags (plus noise
+            and non-answers), such as survey checkboxes
+            (``DIAGNOSIS_CANCER_LOC_LIVER`` = Yes/No). The information is in
+            the column *name*, so its header is ontology-mapped against the
+            routed field's corpus and rows whose cell is a positive flag
+            receive that concept; negative flags and non-answers receive
+            nothing. Also rescues 0/1 flag columns from the
+            ``max_numeric_frac`` skip. These columns appear in
+            :attr:`HarmonizeResult.indicator_routing` instead of ``routing``.
+            Defaults to ``True``.
         schema_kwargs: Extra keyword args for :class:`SchemaMapEngine`
             (e.g. ``mode="auto"``, ``target_schema_path``, ``settings``).
         onto_kwargs: Extra keyword args for every :class:`OntoMapEngine` run
@@ -626,31 +804,55 @@ def harmonize(
 
     routing, skipped = _route(schema_map, field_categories, min_schema_score,
                               data, max_numeric_frac, max_unique_ratio)
+    noise = _noise_values() if drop_noise_values else set()
+    pos_map: Dict[str, List[str]] = {}
+    indicators = pd.DataFrame(columns=_ROUTE_COLS)
+    if map_indicator_headers:
+        routing, skipped, indicators, pos_map = _split_indicator_columns(
+            routing, skipped, data, noise)
     passthrough = _passthrough_route(schema_map, field_categories, min_schema_score,
                                      exclude=id_columns)
     result = HarmonizeResult(schema_map=schema_map, routing=routing,
                              skipped=skipped, samples=samples,
-                             passthrough_routing=passthrough, source_data=data,
+                             passthrough_routing=passthrough,
+                             indicator_routing=indicators, source_data=data,
                              field_order=field_order,
                              multi_valued_fields=multi_valued_fields)
-    if routing.empty:
+    if routing.empty and indicators.empty:
         logger.info("[harmonize] no columns routed to OntologyMapper")
         return result
 
-    noise = _noise_values() if drop_noise_values else set()
-
     # ---- Stage B: ontology mapping, pooled per corpus ---------------------
+    # Indicator columns contribute their *header* as a query; their positive
+    # flag values then point at the header's match in `combined`, so Stage C
+    # emits the header's concept exactly for the rows that are flagged.
+    group_cols = ["corpus_category", "ontology_source"]
+    val_groups = {k: g for k, g in routing.groupby(group_cols, sort=False)} \
+        if not routing.empty else {}
+    ind_groups = {k: g for k, g in indicators.groupby(group_cols, sort=False)} \
+        if not indicators.empty else {}
+    keys = list(val_groups) + [k for k in ind_groups if k not in val_groups]
+
     pieces = []
-    for (category, source), grp in routing.groupby(
-            ["corpus_category", "ontology_source"], sort=False):
-        col_values = {c: _clean_values(data[c], noise) for c in grp["source_column"]}
-        pooled = list(dict.fromkeys(v for vals in col_values.values() for v in vals))
+    for category, source in keys:
+        grp = val_groups.get((category, source))
+        ind = ind_groups.get((category, source))
+        col_values = {c: _clean_values(data[c], noise, drop_non_answer_values)
+                      for c in grp["source_column"]} if grp is not None else {}
+        headers = {}
+        if ind is not None:
+            for _, fam in ind.groupby("curated_field", sort=False):
+                queries = _indicator_queries(list(dict.fromkeys(fam["source_column"])))
+                headers.update({c: q for c, q in queries.items()
+                                if pos_map.get(c) and q})
+        pooled = list(dict.fromkeys(
+            [v for vals in col_values.values() for v in vals] + list(headers.values())))
         if not pooled:
             logger.info("[harmonize] (%s, %s): no values after cleaning", category, source)
             continue
 
         logger.info("[harmonize] OntoMapEngine(%s, %s): %d values from %d column(s)",
-                    category, source, len(pooled), len(col_values))
+                    category, source, len(pooled), len(col_values) + len(headers))
         vc = corpora[category]
         try:
             om = _make_onto_engine(category, pooled, ontology_source=source,
@@ -669,19 +871,41 @@ def harmonize(
                                         .str.lower().map(_label_to_term_id(vc)).fillna(""))
         result.ontology_maps[(category, source)] = om_res
         om_by_value = om_res.rename(columns={"query": "value"})
-        for _, route in grp.iterrows():
-            vals = pd.DataFrame({"value": col_values[route["source_column"]]})
-            for k in routing.columns:
-                vals[k] = route[k]
-            pieces.append(vals.merge(om_by_value, on="value", how="left"))
+        if grp is not None:
+            for _, route in grp.iterrows():
+                vals = pd.DataFrame({"value": col_values[route["source_column"]]})
+                for k in _ROUTE_COLS:
+                    vals[k] = route[k]
+                pieces.append(vals.merge(om_by_value, on="value", how="left"))
+        if ind is not None:
+            by_query = om_res.drop_duplicates("query").set_index("query")
+            for _, route in ind.iterrows():
+                col = route["source_column"]
+                query = headers.get(col)
+                if not query or query not in by_query.index:
+                    continue
+                rec = by_query.loc[query]
+                if not isinstance(rec.get("match1"), str) or not rec["match1"]:
+                    continue
+                # One combined row per raw positive flag value, carrying the
+                # header's match: Stage C then finds (column, "Yes") etc.
+                vals = pd.DataFrame({"value": pos_map[col]})
+                for k in _ROUTE_COLS:
+                    vals[k] = route[k]
+                for k, v in rec.items():
+                    if k not in vals.columns:
+                        vals[k] = v
+                pieces.append(vals)
 
     if pieces:
         combined = _best_per_value(pd.concat(pieces, ignore_index=True))
-        lead = list(routing.columns) + ["value"]
+        lead = _ROUTE_COLS + ["value"]
         result.combined = combined[lead + [c for c in combined.columns if c not in lead]]
 
     # ---- Stage C: per-row merge across columns sharing a curated field ----
-    h = _build_harmonized(data, routing, result.combined, multi_valued_fields, noise)
+    routing_all = pd.concat([routing, indicators], ignore_index=True) \
+        if not indicators.empty else routing
+    h = _build_harmonized(data, routing_all, result.combined, multi_valued_fields)
     if id_columns and not h.empty:
         h = h.merge(samples, on=ROW_ID, how="left")
         lead = [ROW_ID] + id_columns

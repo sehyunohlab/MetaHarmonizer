@@ -376,3 +376,110 @@ def test_term_ids_are_the_corpus_curies(merge_case):
     assert set(h["term_id"]) <= {"UBERON:0001988", "UBERON:0000165", "UBERON:0001052",
                                  "NCIT:C26747", "NCIT:C115935", "NCIT:C3362"}
     assert set(h["ontology_source"]) == {"uberon", "ncit"}
+
+
+# ---------------------------------------------------------------------------
+# One-hot indicator columns and survey non-answers
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def indicator_case(monkeypatch, tmp_path):
+    """LUNG and SKIN are one-hot indicators (yes/no and 1/0); MIXED carries
+    real values next to flags, so it must stay a value column; Diagnosis
+    holds survey non-answers between real values."""
+    FakeOM.calls = []
+    data = pd.DataFrame({
+        "LUNG": ["Yes", "No", "DON'T_KNOW", "YES"],
+        "SKIN": ["1", "0", "0", "1"],
+        "MIXED": ["Yes", "lung", None, "No"],
+        "Diagnosis": ["melanoma", "QUESTION_LEFT_BLANK", "melanoma",
+                      "Prefer not to answer"],
+    }, dtype=str)
+    schema_map = pd.DataFrame([
+        {"query": "LUNG", "stage": "stage3", "match1": "body_site", "match1_score": 0.9},
+        {"query": "SKIN", "stage": "stage3", "match1": "body_site", "match1_score": 0.85},
+        {"query": "MIXED", "stage": "stage3", "match1": "body_site", "match1_score": 0.88},
+        {"query": "Diagnosis", "stage": "stage1", "match1": "disease", "match1_score": 1.0},
+    ])
+    monkeypatch.setattr(pipeline, "_make_schema_engine",
+                        lambda path, **kw: FakeSM(data, schema_map))
+    monkeypatch.setattr(pipeline, "_make_onto_engine", FakeOM)
+    monkeypatch.setattr(sv, "_fetch_terms", fake_fetch(CBIO_TERMS))
+    table = schema(disease="NCIT:C3262", body_site="NCIT:C32221")
+    return lambda **kw: harmonize("x.csv", table, vocab_cache_dir=tmp_path,
+                                  multi_valued_fields={"body_site"}, **kw)
+
+
+def test_indicator_headers_are_mapped_and_flags_select_rows(indicator_case):
+    res = indicator_case()
+    assert list(res.indicator_routing["source_column"]) == ["LUNG", "SKIN"]
+    assert set(res.routing["source_column"]) == {"MIXED", "Diagnosis"}
+    assert res.skipped.empty                      # SKIN rescued from the numeric skip
+    # headers pooled into the body_site corpus run, next to MIXED's values
+    bodysite_q = next(q for c, q, _ in FakeOM.calls if c == BODYSITE)
+    assert bodysite_q == ["lung", "LUNG", "SKIN"]
+    bs = res.harmonized[res.harmonized.curated_field == "body_site"].set_index(ROW_ID)
+    assert bs.loc[0, "value"] == "Lung;Skin"      # Yes + 1 -> both headers' concepts
+    assert bs.loc[0, "term_id"] == "NCIT:C12468;NCIT:C12470"
+    assert bs.loc[0, "original_value"] == "Yes;1"
+    assert bs.loc[0, "source_columns"] == "LUNG;SKIN"
+    assert bs.loc[1, "value"] == "Lung"           # only MIXED's real value
+    assert bs.loc[1, "source_columns"] == "MIXED"
+    assert 2 not in bs.index                      # DON'T_KNOW / 0 / empty -> nothing
+    assert bs.loc[3, "value"] == "Lung;Skin"      # 'YES' flag, case-insensitive
+    w = res.wide(provenance=True)
+    assert w.loc[0, "body_site_schema_score"] == 0.85   # min over LUNG, SKIN
+
+
+def test_non_answers_are_abstained_not_force_mapped(indicator_case):
+    res = indicator_case()
+    disease_q = next(q for c, q, _ in FakeOM.calls if c == DISEASE)
+    assert disease_q == ["melanoma"]              # non-answers never reach OM
+    d = res.harmonized[res.harmonized.curated_field == "disease"]
+    assert sorted(d[ROW_ID]) == [0, 2]
+
+
+def test_non_answer_dropping_can_be_disabled(indicator_case):
+    indicator_case(drop_non_answer_values=False)
+    disease_q = next(q for c, q, _ in FakeOM.calls if c == DISEASE)
+    assert "QUESTION_LEFT_BLANK" in disease_q
+
+
+def test_indicator_detection_can_be_disabled(indicator_case):
+    res = indicator_case(map_indicator_headers=False)
+    assert res.indicator_routing.empty
+    assert "LUNG" in set(res.routing["source_column"])
+    reasons = dict(zip(res.skipped["source_column"], res.skipped["reason"]))
+    assert reasons["SKIN"].startswith("numeric")  # no rescue
+    bs = res.harmonized[res.harmonized.curated_field == "body_site"]
+    assert set(bs["source_columns"]) == {"MIXED"}  # flags are noise: headers unused
+
+
+def test_header_query_and_answer_normalization():
+    assert pipeline._header_query("METS_SITES_AT_METS_DX_LIVER") == "METS SITES AT METS DX LIVER"
+    assert pipeline._norm_answer("DON'T_KNOW") == "dont know"
+    assert pipeline._norm_answer(" Prefer not  to answer ") == "prefer not to answer"
+    # a column of only negative flags is an indicator with nothing to emit
+    s = pd.Series(["No", "no", None, "Unknown"])
+    assert pipeline._flag_values(s, {"unknown"}) == []
+    # substantive values disqualify
+    assert pipeline._flag_values(pd.Series(["Yes", "lung"]), set()) is None
+
+
+def test_indicator_family_prefix_is_stripped_from_queries():
+    q = pipeline._indicator_queries([
+        "DIAGNOSIS_CANCER_LOC_BRAIN", "DIAGNOSIS_CANCER_LOC_LIVER",
+        "DIAGNOSIS_CANCER_BONE",
+        "METS_SITES_AT_METS_DX_LIVER", "METS_SITES_AT_METS_ABST_LIVER",
+    ])
+    assert q["DIAGNOSIS_CANCER_LOC_BRAIN"] == "BRAIN"
+    assert q["DIAGNOSIS_CANCER_LOC_LIVER"] == "LIVER"
+    assert q["DIAGNOSIS_CANCER_BONE"] == "BONE"       # 2-token shared prefix
+    assert q["METS_SITES_AT_METS_DX_LIVER"] == "DX LIVER"
+    assert q["METS_SITES_AT_METS_ABST_LIVER"] == "ABST LIVER"
+    # lone columns, or no >=2-token shared prefix, keep the whole header
+    assert pipeline._indicator_queries(["HISPANIC"]) == {"HISPANIC": "HISPANIC"}
+    assert pipeline._indicator_queries(["LUNG", "SKIN"]) == {"LUNG": "LUNG", "SKIN": "SKIN"}
+    # a column that IS another's prefix keeps its whole header
+    q = pipeline._indicator_queries(["TUMOR_SITE", "TUMOR_SITE_LIVER"])
+    assert q["TUMOR_SITE"] == "TUMOR SITE" and q["TUMOR_SITE_LIVER"] == "LIVER"
