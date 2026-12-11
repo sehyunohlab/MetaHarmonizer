@@ -662,6 +662,7 @@ def harmonize(
     drop_noise_values: bool = True,
     drop_non_answer_values: bool = True,
     map_indicator_headers: bool = True,
+    indicator_min_score: float = 0.5,
     schema_kwargs: Optional[Dict[str, Any]] = None,
     onto_kwargs: Optional[Dict[str, Any]] = None,
     multi_valued_fields: Optional[Iterable[str]] = None,
@@ -714,6 +715,16 @@ def harmonize(
             ``max_numeric_frac`` skip. These columns appear in
             :attr:`HarmonizeResult.indicator_routing` instead of ``routing``.
             Defaults to ``True``.
+        indicator_min_score: Minimum OntologyMapper ``match1_score`` for an
+            indicator column's *header* mapping to be emitted; below it the
+            column stays listed in ``indicator_routing`` but contributes no
+            values. Guards binary attribute columns whose field corpus holds
+            no concept for the header (``antibiotics_current_use`` against an
+            allowed-values corpus of ``{Yes, No}`` maps to *No* at 0.35):
+            without a floor, that junk match would be stamped on every
+            positive row. Legitimate header mappings score well above it
+            (family-stripped site headers hit Stage 1 at 1.0; embedded ones
+            ~0.7+). Defaults to ``0.5``, the engine's Stage-2 convention.
         schema_kwargs: Extra keyword args for :class:`SchemaMapEngine`
             (e.g. ``mode="auto"``, ``target_schema_path``, ``settings``).
         onto_kwargs: Extra keyword args for every :class:`OntoMapEngine` run
@@ -886,6 +897,16 @@ def harmonize(
                     continue
                 rec = by_query.loc[query]
                 if not isinstance(rec.get("match1"), str) or not rec["match1"]:
+                    continue
+                try:
+                    score = float(rec.get("match1_score"))
+                except (TypeError, ValueError):
+                    score = float("nan")
+                if not score >= indicator_min_score:
+                    logger.info(
+                        "[harmonize] indicator %s: header %r -> %r scores %.3f "
+                        "< indicator_min_score %.2f — not emitted",
+                        col, query, rec["match1"], score, indicator_min_score)
                     continue
                 # One combined row per raw positive flag value, carrying the
                 # header's match: Stage C then finds (column, "Yes") etc.

@@ -455,6 +455,19 @@ def test_indicator_detection_can_be_disabled(indicator_case):
     assert set(bs["source_columns"]) == {"MIXED"}  # flags are noise: headers unused
 
 
+def test_indicator_emission_respects_min_score(indicator_case):
+    # FakeOM scores every header match 0.9: a floor above that abstains the
+    # headers (columns stay listed in indicator_routing, nothing is emitted),
+    # the default floor (0.5) lets them through.
+    res = indicator_case(indicator_min_score=0.95)
+    assert set(res.indicator_routing["source_column"]) == {"LUNG", "SKIN"}
+    bs = res.harmonized[res.harmonized.curated_field == "body_site"]
+    assert not any(bs["source_columns"].str.contains("LUNG|SKIN"))
+    res = indicator_case()
+    bs = res.harmonized[res.harmonized.curated_field == "body_site"]
+    assert any(bs["source_columns"].str.contains("LUNG"))
+
+
 def test_header_query_and_answer_normalization():
     assert pipeline._header_query("METS_SITES_AT_METS_DX_LIVER") == "METS SITES AT METS DX LIVER"
     assert pipeline._norm_answer("DON'T_KNOW") == "dont know"
