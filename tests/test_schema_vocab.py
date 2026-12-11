@@ -166,9 +166,9 @@ def test_multi_valued_defaults_from_schema_table(monkeypatch, tmp_path):
     seen = {}
     real = pipeline._build_harmonized
 
-    def spy(data, routing, combined, multi, noise):
+    def spy(data, routing, combined, multi):
         seen["multi"] = set(multi)
-        return real(data, routing, combined, multi, noise)
+        return real(data, routing, combined, multi)
 
     data = pd.DataFrame({"dx": ["healthy"]}, dtype=str)
     sm = pd.DataFrame([{"query": "dx", "stage": "stage1", "match1": "disease", "match1_score": 1.0}])
