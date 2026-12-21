@@ -361,3 +361,106 @@ def test_excluded_branches_are_dropped_and_keyed_apart(tmp_path):
     assert bs.key != st.key and len(st.corpus_df) == 6
     # an exclusion whose prefix matches no root removes nothing
     assert len(odd.corpus_df) == 6 and odd.key == st.key
+
+
+# --- @static_values sidecar ---------------------------------------------------
+
+SIDECAR_TABLE = pd.DataFrame({
+    "col.name": ["histology", "sex", "kit"],
+    "col.class": ["character", "character", "character"],
+    "multiplevalues": ["TRUE", "FALSE", "FALSE"],
+    "corpus.type": ["dynamic_enum|static_enum", "static_enum", "custom_enum"],
+    "dynamic.enum": ["NCIT:C28099", "NA", "NA"],
+    "dynamic.enum.property": ["descendant", "NA", "NA"],
+    "allowedvalues": ["@static_values", "Female|Male", "@static_values"],
+    "static.enum": ["@static_values", "NCIT:C16576|NCIT:C20197", "NA"],
+})
+
+SIDECAR = pd.DataFrame({
+    "col.name": ["histology", "histology", "histology", "kit", "kit"],
+    "label": ["Adenoma, NOS", "Kaposi Sarcoma", "No ID Label",
+              "PowerSoil Kit", "QIAamp"],
+    "id": ["NCIT:C2855", "NCIT:C9087", "", "", ""],
+})
+
+INLINE_EQUIVALENT = SIDECAR_TABLE.assign(**{
+    "allowedvalues": ["Adenoma, NOS|Kaposi Sarcoma|No ID Label", "Female|Male",
+                      "PowerSoil Kit|QIAamp"],
+    "static.enum": ["NCIT:C2855|NCIT:C9087|NA", "NCIT:C16576|NCIT:C20197", "NA"],
+})
+
+
+def _write(tmp_path, table=SIDECAR_TABLE, sidecar=SIDECAR):
+    p = tmp_path / "foo_schema.csv"
+    table.to_csv(p, index=False)
+    if sidecar is not None:
+        sidecar.to_csv(tmp_path / "foo_static_values.csv", index=False)
+    return p
+
+
+def test_sidecar_resolves_from_sibling_file(tmp_path):
+    v = sv.read_schema_table(_write(tmp_path))
+    assert v == sv.read_schema_table(INLINE_EQUIVALENT)
+    h = v["histology"]
+    assert h.allowed_values == ("Adenoma, NOS", "Kaposi Sarcoma", "No ID Label")
+    assert h.allowed_codes == ("NCIT:C2855", "NCIT:C9087", "")
+    assert h.roots == ("NCIT:C28099",)
+    assert v["kit"].allowed_values == ("PowerSoil Kit", "QIAamp")
+    assert v["kit"].allowed_codes == ("", "")
+
+
+def test_sidecar_resolves_from_explicit_argument():
+    v = sv.read_schema_table(SIDECAR_TABLE, static_values=SIDECAR)
+    assert v == sv.read_schema_table(INLINE_EQUIVALENT)
+
+
+def test_dataframe_with_sentinel_and_no_sidecar_is_an_error():
+    with pytest.raises(ValueError, match="static_values="):
+        sv.read_schema_table(SIDECAR_TABLE)
+
+
+def test_path_with_sentinel_and_no_sidecar_file_is_an_error(tmp_path):
+    p = _write(tmp_path, sidecar=None)
+    with pytest.raises(ValueError, match="foo_static_values.csv"):
+        sv.read_schema_table(p)
+
+
+def test_sidecar_rows_without_sentinel_are_orphans(tmp_path):
+    p = _write(tmp_path, table=INLINE_EQUIVALENT)
+    with pytest.raises(ValueError, match="orphan"):
+        sv.read_schema_table(p)
+
+
+def test_sidecar_missing_a_marked_field_is_an_error():
+    only_kit = SIDECAR[SIDECAR["col.name"] == "kit"]
+    with pytest.raises(ValueError, match="histology"):
+        sv.read_schema_table(SIDECAR_TABLE, static_values=only_kit)
+
+
+def test_sentinel_in_static_enum_only_is_an_error():
+    t = SIDECAR_TABLE.assign(allowedvalues=["Adenoma, NOS", "Female|Male", "x"])
+    with pytest.raises(ValueError, match="allowedvalues"):
+        sv.read_schema_table(t, static_values=SIDECAR)
+
+
+def test_duplicate_sidecar_labels_are_an_error():
+    dup = pd.concat([SIDECAR, SIDECAR.iloc[[0]]], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicate"):
+        sv.read_schema_table(SIDECAR_TABLE, static_values=dup)
+
+
+def test_malformed_sidecar_columns_are_an_error():
+    bad = SIDECAR.rename(columns={"id": "curie"})
+    with pytest.raises(ValueError, match="col.name,label,id"):
+        sv.read_schema_table(SIDECAR_TABLE, static_values=bad)
+
+
+def test_tables_without_sentinel_are_untouched(tmp_path):
+    p = tmp_path / "plain_schema.csv"
+    CBIO_DICT.to_csv(p, index=False)
+    assert sv.read_schema_table(p) == sv.read_schema_table(CBIO_DICT)
+
+
+def test_target_schema_frame_resolves_sidecar(tmp_path):
+    ts = sv.target_schema_frame(_write(tmp_path))
+    assert list(ts[ts["field_name"] == "histology"]["ontology_root"]) == ["NCIT:C28099"]

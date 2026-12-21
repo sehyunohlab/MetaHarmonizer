@@ -514,6 +514,11 @@ def harmonize(
             DataFrame) with ``ColName`` and, optionally, ``ColClass``,
             ``MultipleValues``, ``DynamicEnum``, ``DynamicEnumProperty`` and
             ``AllowedValues`` columns (see :mod:`metaharmonizer.schema_vocab`).
+            A table whose cells hold the ``@static_values`` sentinel is
+            resolved from its ``<stem>_static_values.csv`` sidecar, found next
+            to the table when it is given as a path; a DataFrame with the
+            sentinel must be resolved first (``schema_vocab.load_schema_table``
+            with ``static_values=``).
             Required. Its fields are the SchemaMapper target schema (unless
             ``schema_kwargs`` sets ``target_schema_path``), and each field's
             ``DynamicEnum`` roots and ``AllowedValues`` labels are its
