@@ -62,6 +62,7 @@ examples/**/*_files/
 
 # ── Claude Code local config ─────────────────────────────────────────
 .claude/
+CLAUDE.md
 
 # ── Misc dev scratch the app frontend lives in a separate repo ───────
 *app.py
