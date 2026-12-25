@@ -101,6 +101,6 @@ prior runs).
     evaluation is recommended.
     -   Sample inputs: `data/disease_query_updated.csv`,
         `data/disease_corpus_updated.csv`, and the
-        `data/disease_*_for_NCIT:C3262.csv` query/corpus pair
+        `data/disease_*_for_NCIT_C3262.csv` query/corpus pair
     -   The NCI label-mismatch cell calls the NCI API and requires
         network access
