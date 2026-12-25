@@ -4,6 +4,7 @@ import faiss
 import torch
 from transformers import AutoTokenizer
 import metaharmonizer.models.ontology_models as otm
+from metaharmonizer.utils.embeddings import shared_encode
 
 
 class OntoMapST(otm.OntoModelsBase):
@@ -116,10 +117,12 @@ class OntoMapST(otm.OntoModelsBase):
         Returns:
             numpy.ndarray or torch.Tensor: The output embeddings.
         """
-        return self.model.encode(
-            query_list,
-            convert_to_tensor=convert_to_tensor,
-            device='cuda' if torch.cuda.is_available() else 'cpu')
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        return shared_encode(
+            self.model, query_list, ('st', convert_to_tensor, device),
+            lambda: self.model.encode(query_list,
+                                      convert_to_tensor=convert_to_tensor,
+                                      device=device))
 
     def get_match_results(self,
                           ground_truth_map: dict[str, str] = None,

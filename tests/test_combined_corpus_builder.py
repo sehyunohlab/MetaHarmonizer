@@ -17,6 +17,7 @@ from metaharmonizer.knowledge_db.combined_corpus_builder import (
     merge_match_results,
     run_ontology_partitioned,
 )
+from metaharmonizer.utils.embeddings import shared_encode
 
 
 def _rec(obo_id: str, label: str = "") -> dict:
@@ -441,3 +442,29 @@ class TestRunOntologyPartitioned:
         row = merged.iloc[0]
         assert row["match1"] == "crohn-mondo" and row["match1_score"] == 0.9
         assert row["match2"] == "crohn-ncit"
+
+    def test_partitions_share_query_encodes(self, builder, monkeypatch):
+        """The partition runs share one block, so a list that every partition
+        encodes (here stage 2's and the synonym stage's) is encoded once."""
+        recs = builder.build(dynamic_roots=["NCIT:C7057", "MONDO:0000001"])
+        encodes = []
+
+        class FakeEngine:
+            def __init__(self, *, query_ls, top_k, **kw):
+                self.query_ls = query_ls
+                self.top_k = top_k
+
+            def run(self):
+                for stage in ("st", "syn"):
+                    shared_encode("model", self.query_ls, (stage,),
+                                  lambda: encodes.append(stage))
+                return _result_frame([(q, [("label", 0.5)]) for q in self.query_ls],
+                                     top_k=self.top_k)
+
+        monkeypatch.setattr(
+            "metaharmonizer.engine.ontology_mapping_engine.OntoMapEngine",
+            FakeEngine,
+        )
+        run_ontology_partitioned(recs, corpus_category="disease",
+                                 query_ls=["crohn"], top_k=2)
+        assert encodes == ["st", "syn"]

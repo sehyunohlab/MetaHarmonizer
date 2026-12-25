@@ -7,7 +7,7 @@ import numpy as np
 from typing import List, Dict, Optional, Set
 from pathlib import Path
 from collections import OrderedDict
-from metaharmonizer.utils.embeddings import EmbeddingAdapter
+from metaharmonizer.utils.embeddings import EmbeddingAdapter, shared_encode
 from metaharmonizer.utils.model_loader import get_embedding_model_cached
 from metaharmonizer.knowledge_db import ensure_knowledge_db
 from metaharmonizer.knowledge_db.db_clients.nci_db import NCIDb  # kept for backward compat
@@ -191,9 +191,12 @@ class SynonymDict:
 
     # ---------------- Encoding ----------------
     def _encode(self, texts: List[str]) -> np.ndarray:
-        vecs = self.embedder.embed_documents(texts)
-        vecs = np.asarray(vecs, dtype=np.float32)
-        return self._l2_normalize(vecs)
+        def encode():
+            vecs = self.embedder.embed_documents(texts)
+            vecs = np.asarray(vecs, dtype=np.float32)
+            return self._l2_normalize(vecs)
+
+        return shared_encode(self.embedder.model, texts, ('syn',), encode)
 
     # ---------------- Build Index from NCI API ----------------
     def _build_faiss_index_from_synonyms(self, db_ids: List[int],

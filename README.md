@@ -643,6 +643,25 @@ the \~19 sec warm figure is for the 1,560-term query example below
 (`examples/data/disease_query_updated.csv`). Apple M4 Pro (12-core, 64
 GB).
 
+#### 🤔 I map the same values against several corpora. Can the runs share work?
+
+Yes, when they encode the same values. Each `OntoMapEngine` run encodes
+the values that exact matching leaves (stage 2) and the low-scoring ones
+(synonym stage). Inside `shared_query_embeddings()`, a run that encodes
+the same list as an earlier run, with the same model and options, reuses
+its vectors, so the results do not change.
+`run_ontology_partitioned` already maps its partitions inside this block.
+
+``` python
+from metaharmonizer import OntoMapEngine
+from metaharmonizer.utils.embeddings import shared_query_embeddings
+
+with shared_query_embeddings():
+    results = [OntoMapEngine(corpus_category="disease", query_ls=values,
+                             corpus_df=corpus).run()
+               for corpus in corpora]
+```
+
 #### 🤔 Where does MetaHarmonizer store its caches and models?
 
 Under `~/.metaharmonizer/` by default: Hugging Face encoders in

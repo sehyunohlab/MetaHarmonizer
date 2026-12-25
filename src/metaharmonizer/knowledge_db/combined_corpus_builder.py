@@ -828,7 +828,9 @@ def run_ontology_partitioned(
     Partitions ``records`` by ontology, runs one :class:`OntoMapEngine` per
     ontology with that single-ontology corpus (satisfying the engine's
     single-prefix requirement), then merges the per-ontology results into one
-    ranked top-k per query via :func:`merge_match_results`.
+    ranked top-k per query via :func:`merge_match_results`. The runs execute
+    inside ``metaharmonizer.utils.embeddings.shared_query_embeddings``, so a
+    run that encodes the same values as an earlier partition reuses its vectors.
 
     Parameters
     ----------
@@ -855,21 +857,23 @@ def run_ontology_partitioned(
         The merged result, and optionally the ``{ontology: frame}`` partials.
     """
     from metaharmonizer.engine.ontology_mapping_engine import OntoMapEngine
+    from metaharmonizer.utils.embeddings import shared_query_embeddings
 
     groups = CombinedCorpusBuilder.partition_by_ontology(records)
     partials: dict[str, pd.DataFrame] = {}
-    for ontology, recs in groups.items():
-        corpus_df = CombinedCorpusBuilder.to_dataframe(recs)
-        engine = OntoMapEngine(
-            corpus_category=corpus_category,
-            query_ls=query_ls,
-            top_k=top_k,
-            corpus_df=corpus_df,
-            ontology_source=ontology,
-            ground_truth_map=ground_truth_map,
-            **(engine_kwargs or {}),
-        )
-        partials[ontology] = engine.run()
+    with shared_query_embeddings():
+        for ontology, recs in groups.items():
+            corpus_df = CombinedCorpusBuilder.to_dataframe(recs)
+            engine = OntoMapEngine(
+                corpus_category=corpus_category,
+                query_ls=query_ls,
+                top_k=top_k,
+                corpus_df=corpus_df,
+                ontology_source=ontology,
+                ground_truth_map=ground_truth_map,
+                **(engine_kwargs or {}),
+            )
+            partials[ontology] = engine.run()
 
     merged = merge_match_results(partials.values(), top_k=top_k)
     return (merged, partials) if return_partials else merged
