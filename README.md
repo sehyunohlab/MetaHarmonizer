@@ -650,6 +650,7 @@ the values that exact matching leaves (stage 2) and the low-scoring ones
 (synonym stage). Inside `shared_query_embeddings()`, a run that encodes
 the same list as an earlier run, with the same model and options, reuses
 its vectors, so the results do not change.
+`run_ontology_partitioned` already maps its partitions inside this block.
 
 ``` python
 from metaharmonizer import OntoMapEngine
