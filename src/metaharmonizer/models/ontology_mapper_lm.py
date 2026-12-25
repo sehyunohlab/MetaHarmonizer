@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import torch
 import metaharmonizer.models.ontology_models as otm
+from metaharmonizer.utils.embeddings import shared_encode
 
 
 class OntoMapLM(otm.OntoModelsBase):
@@ -116,11 +117,15 @@ class OntoMapLM(otm.OntoModelsBase):
             list[list[float]] or torch.Tensor: The output embeddings.
         """
         batch_size = 512
-        all_embs = []
-        for i in range(0, len(query_list), batch_size):
-            batch = query_list[i:i + batch_size]
-            all_embs.extend(self.model.embed_documents(batch))
-        arr = np.array(all_embs, dtype="float32")
+
+        def encode():
+            all_embs = []
+            for i in range(0, len(query_list), batch_size):
+                batch = query_list[i:i + batch_size]
+                all_embs.extend(self.model.embed_documents(batch))
+            return np.array(all_embs, dtype="float32")
+
+        arr = shared_encode(self.model.model, query_list, ('lm',), encode)
         if convert_to_tensor:
             return torch.tensor(arr)
         return arr.tolist()

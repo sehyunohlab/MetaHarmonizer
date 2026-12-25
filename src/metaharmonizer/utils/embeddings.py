@@ -1,8 +1,61 @@
-from typing import List, Any
+import copy
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import List, Any, Callable, Iterator
 import numpy as np
 from transformers import AutoTokenizer
 
 import torch
+
+# (model, texts, options) -> embeddings encoded inside shared_query_embeddings().
+_shared_embeddings: ContextVar[dict | None] = ContextVar(
+    "metaharmonizer_shared_query_embeddings", default=None)
+
+
+@contextmanager
+def shared_query_embeddings() -> Iterator[None]:
+    """Let ontology-mapping runs inside the block share their query embeddings.
+
+    Mapping the same values against several corpora takes one ``OntoMapEngine``
+    run per ontology or corpus unit (as ``run_ontology_partitioned`` does).
+    Each run encodes the values that exact matching leaves (stage 2) and the
+    low-scoring ones (synonym stage), so runs whose corpora leave the same
+    values encode the same lists. Inside this block, a list encoded again with
+    the same model and options gets a copy of the first result instead of
+    running the model again.
+
+    Lists are matched whole, never text by text: a text's vector can change
+    with the batch it is encoded in, so whole-list reuse keeps results
+    bit-identical. The cache lives in a context variable, so blocks in other
+    threads or asyncio tasks never see it; a nested block joins the enclosing
+    one, and the cache is dropped when the outermost block exits.
+    """
+    if _shared_embeddings.get() is not None:
+        yield
+        return
+    token = _shared_embeddings.set({})
+    try:
+        yield
+    finally:
+        _shared_embeddings.reset(token)
+
+
+def shared_encode(model: Any, texts: List[str], options: tuple,
+                  encode: Callable[[], Any]) -> Any:
+    """Return ``encode()``. Inside :func:`shared_query_embeddings` it runs once
+    per ``model``, whole ``texts`` and ``options``, and every caller gets a copy.
+
+    ``options`` must name the call site and anything else that changes the
+    vectors, so that different encodes of the same texts are never shared.
+    """
+    cache = _shared_embeddings.get()
+    if cache is None:
+        return encode()
+    key = (model, tuple(texts), options)
+    if key not in cache:
+        cache[key] = encode()
+    # A copy, so one caller changing its embeddings can't change another's.
+    return copy.deepcopy(cache[key])
 
 
 class EmbeddingAdapter:
