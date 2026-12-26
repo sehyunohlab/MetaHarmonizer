@@ -20,6 +20,12 @@ the vocabulary its values come from. Two columns carry that vocabulary:
   :class:`~metaharmonizer.knowledge_db.combined_corpus_builder.CombinedCorpusBuilder`
   shares.
 
+A long closed list may live in a *static-values sidecar* next to the table
+(``<stem>_static_values.csv``), with the sentinel ``@static_values`` in the
+table's cells; :func:`load_schema_table` resolves it, finding the sidecar by
+name next to a table given as a path, or from the ``static_values`` argument
+for a table given as a DataFrame (see :func:`resolve_static_values`).
+
 :func:`read_schema_table` parses such a table into :class:`FieldVocab` records,
 :func:`target_schema_frame` turns it into the target-schema CSV layout that
 :class:`SchemaMapEngine` reads, and :func:`build_corpora` turns a
@@ -129,15 +135,136 @@ def _to_bool(v) -> bool:
     return _cell(v).lower() in {"true", "t", "yes", "y", "1"}
 
 
-def load_schema_table(schema_table: Union[str, Path, pd.DataFrame]) -> pd.DataFrame:
+# --- @static_values sidecar ---------------------------------------------------
+# A long closed list may live next to its schema table in
+# ``<stem>_static_values.csv`` (``col.name,label,id`` — one value per row; stem
+# is the table's name minus ``_schema.csv``), with the sentinel
+# ``@static_values`` in the table's ``allowedvalues`` cell, and in
+# ``static.enum`` too when the labels carry term IDs (registry convention,
+# docs/target_schema.md §5). Resolution joins the sidecar rows back into the
+# usual ``|`` lists in file order, so everything downstream reads the table as
+# if the lists were inline. An unresolvable sentinel is an error, never data: a
+# reader that kept the literal string would silently make it a field's one
+# allowed label.
+STATIC_VALUES_SENTINEL = "@static_values"
+_SIDECAR_COLUMNS = ("col.name", "label", "id")
+
+
+def static_values_path(schema_table: Union[str, Path]) -> Path:
+    """``x/foo_schema.csv`` -> ``x/foo_static_values.csv`` (registry convention)."""
+    p = Path(schema_table)
+    return p.parent / re.sub(r"(_schema)?\.csv$", "_static_values.csv", p.name)
+
+
+def _is_sentinel(v) -> bool:
+    return isinstance(v, str) and v.strip() == STATIC_VALUES_SENTINEL
+
+
+def _load_sidecar(static_values) -> Dict[str, List[Tuple[str, str]]]:
+    """``{field: [(label, id), ...]}`` in file order; ``id`` is ``""`` when absent."""
+    sv = (static_values.copy() if isinstance(static_values, pd.DataFrame)
+          else pd.read_csv(static_values, dtype=str, keep_default_na=False))
+    if list(sv.columns) != list(_SIDECAR_COLUMNS):
+        raise ValueError(f"static-values sidecar needs exactly the columns "
+                         f"{','.join(_SIDECAR_COLUMNS)}; has {list(sv.columns)}")
+    values: Dict[str, List[Tuple[str, str]]] = {}
+    for i, r in enumerate(sv.itertuples(index=False), start=2):
+        f, label = _cell(r[0]), str(r[1]).strip()
+        code = "" if _cell(r[2]) in ("", "NA") else _cell(r[2])
+        if not f or not label or label == "NA":
+            raise ValueError(f"static-values sidecar line {i}: empty "
+                             + ("col.name" if not f else "label"))
+        values.setdefault(f, []).append((label, code))
+    for f, pairs in values.items():
+        labels = [lab for lab, _ in pairs]
+        if len(set(labels)) != len(labels):
+            dup = sorted({lab for lab in labels if labels.count(lab) > 1})
+            raise ValueError(f"static-values sidecar: duplicate label(s) for "
+                             f"{f!r}: {', '.join(dup)}")
+    return values
+
+
+def resolve_static_values(
+    df: pd.DataFrame,
+    schema_table: Union[str, Path, None] = None,
+    static_values: Union[str, Path, pd.DataFrame, None] = None,
+) -> pd.DataFrame:
+    """Resolve ``@static_values`` sentinels in ``df``, in place.
+
+    ``static_values`` is the sidecar (path or ``col.name,label,id`` DataFrame);
+    when it is not given and ``schema_table`` is a path, the sibling
+    ``<stem>_static_values.csv`` is used if it exists. Raises ``ValueError`` on
+    a sentinel without sidecar rows, sidecar rows no sentinel claims (orphans),
+    and a malformed sidecar, so a run never continues on a half-read table.
+    """
+    name_c = _pick(df, _NAME_COLS)
+    allow_c, static_c = _pick(df, _ALLOWED_COLS), _pick(df, _STATIC_COLS)
+    av_hit = df[allow_c].map(_is_sentinel) if allow_c else pd.Series(False, index=df.index)
+    se_hit = df[static_c].map(_is_sentinel) if static_c else pd.Series(False, index=df.index)
+    if static_values is None and schema_table is not None:
+        p = static_values_path(schema_table)
+        if p.exists():
+            static_values = p
+    if not (av_hit.any() or se_hit.any()):
+        if static_values is not None:
+            orphans = sorted(_load_sidecar(static_values))
+            raise ValueError(f"static-values sidecar has rows for "
+                             f"{', '.join(orphans)} but no cell in the schema "
+                             f"table is {STATIC_VALUES_SENTINEL} (orphan rows)")
+        return df
+    if se_hit.any() and name_c is not None:
+        bad = df.loc[se_hit & ~av_hit, name_c].tolist()
+        if bad:
+            raise ValueError(f"static.enum is {STATIC_VALUES_SENTINEL} but "
+                             f"allowedvalues is not, for: {', '.join(bad)} — the "
+                             "sentinel goes in allowedvalues (and in static.enum "
+                             "when the labels have IDs)")
+    if static_values is None:
+        where = (f"no {static_values_path(schema_table).name} next to the table"
+                 if schema_table is not None else
+                 "the table was given as a DataFrame; pass static_values= (the "
+                 "sidecar's path or a col.name,label,id DataFrame)")
+        raise ValueError(f"the schema table marks value lists as "
+                         f"{STATIC_VALUES_SENTINEL} but no sidecar was found: {where}")
+    values = _load_sidecar(static_values)
+    resolved = set()
+    for idx in df.index[av_hit | se_hit]:
+        f = _cell(df.at[idx, name_c]) if name_c else ""
+        pairs = values.get(f)
+        if not pairs:
+            raise ValueError(f"{f or '<unnamed field>'}: marked "
+                             f"{STATIC_VALUES_SENTINEL} but the static-values "
+                             "sidecar has no rows for it")
+        resolved.add(f)
+        if av_hit[idx]:
+            df.at[idx, allow_c] = "|".join(lab for lab, _ in pairs)
+        if se_hit[idx]:
+            df.at[idx, static_c] = ("NA" if all(not c for _, c in pairs)
+                                    else "|".join(c or "NA" for _, c in pairs))
+    orphans = sorted(set(values) - resolved)
+    if orphans:
+        raise ValueError(f"static-values sidecar has rows for {', '.join(orphans)} "
+                         f"but the table's cells are not {STATIC_VALUES_SENTINEL} "
+                         "(orphan rows)")
+    return df
+
+
+def load_schema_table(
+    schema_table: Union[str, Path, pd.DataFrame],
+    static_values: Union[str, Path, pd.DataFrame, None] = None,
+) -> pd.DataFrame:
     if isinstance(schema_table, pd.DataFrame):
-        return schema_table.copy()
-    return pd.read_csv(schema_table, dtype=str, keep_default_na=False)
+        return resolve_static_values(schema_table.copy(), None, static_values)
+    df = pd.read_csv(schema_table, dtype=str, keep_default_na=False)
+    return resolve_static_values(df, schema_table, static_values)
 
 
-def read_schema_table(schema_table: Union[str, Path, pd.DataFrame]) -> Dict[str, FieldVocab]:
+def read_schema_table(
+    schema_table: Union[str, Path, pd.DataFrame],
+    static_values: Union[str, Path, pd.DataFrame, None] = None,
+) -> Dict[str, FieldVocab]:
     """Field name → :class:`FieldVocab` for every row of a schema table."""
-    df = load_schema_table(schema_table)
+    df = load_schema_table(schema_table, static_values)
     name = _pick(df, _NAME_COLS)
     if name is None:
         raise ValueError(f"schema table needs a field-name column {_NAME_COLS}; "
@@ -176,14 +303,17 @@ def read_schema_table(schema_table: Union[str, Path, pd.DataFrame]) -> Dict[str,
     return out
 
 
-def target_schema_frame(schema_table: Union[str, Path, pd.DataFrame]) -> pd.DataFrame:
+def target_schema_frame(
+    schema_table: Union[str, Path, pd.DataFrame],
+    static_values: Union[str, Path, pd.DataFrame, None] = None,
+) -> pd.DataFrame:
     """The table in SchemaMapEngine's target-schema layout.
 
     Columns ``field_name``, ``is_numeric_field`` (from ``ColClass`` when
     present) and ``ontology_root`` (the NCIt roots only, ``|``-joined, since
     SchemaMapper's Stage 2 searches NCIt).
     """
-    df = load_schema_table(schema_table)
+    df = load_schema_table(schema_table, static_values)
     if "field_name" in df.columns and "ColName" not in df.columns:
         return df  # already in SchemaMapEngine layout
     vocab = read_schema_table(df)
